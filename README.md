@@ -1,7 +1,7 @@
 # sensirion-sgp4x
 
-This is a platform agnostic driver for Sensirion SGP4x series of VOC and NOx sensors using traits from [`embedded-hal`]() and [`embedded-hal-async`]()
-to allow generalized use on any [`no_std`](https://docs.rust-embedded.org/book/intro/no-std.html) platform. It provides both a blocking interface by default and an asynchronous interface by enabling the `embedded-hal-async` feature.
+This is a platform agnostic driver for Sensirion SGP4x series of VOC and NOx sensors using traits from [`embedded-hal`](https://docs.rs/embedded-hal/latest/embedded_hal/) and [`embedded-hal-async`](https://docs.rs/embedded-hal-async/latest/embedded_hal_async/) to allow generalized use on any [`no_std`](https://docs.rust-embedded.org/book/intro/no-std.html) platform. It provides both a blocking interface by default and
+an asynchronous interface by enabling the `embedded-hal-async` feature.
 
 ## Device
 
@@ -12,39 +12,88 @@ The SGP4x family of digital gas sensors, including the SGP40 and SGP41, is desig
 | **SGP40** | VOCs | Yes | VOC raw signal (processed into VOC Index) | Air purifiers, HVAC, demand-controlled ventilation |
 | **SGP41** | VOCs + NOx | Yes | VOC and NOx raw signals (processed into VOC & NOx Indexes) | Advanced air quality monitoring, smart homes |
 
-## Features
+> [!IMPORTANT]
+> The sensor returns *raw signals*, not an air quality index. Converting them to the VOC and NOx indexes the datasheet talks about takes Sensirion's Gas Index Algorithm, which is deliberately out of scope here: it is stateful signal processing, not a bus driver. Use [`gas-index-algorithm`](https://crates.io/crates/gas-index-algorithm) (an unofficial `no_std` Rust port) or bind Sensirion's own [C implementation](https://github.com/Sensirion/gas-index-algorithm).
 
-| Feature                               | Blocking  | Async |
-| ------------------------------------- | --------- | ----- |
-| Execute conditioning (SGP41 only)     | ✅        | ✅    |
-| Measure raw signal                    | ✅        | ✅    |
-| Measure w/humidity compensation       | ✅        | ✅    |
-| Disable heater                        | ✅        | ✅    |
-| Execute self test                     | ✅        | ✅    |
-| Get serial number                     | ✅        | ✅    |
+> [!NOTE]
+> The hotplate keeps heating after a measurement, and it is what makes the SGP4x draw current. Call `heater_disable` once you are done measuring.
+
+- [SGP40 datasheet](https://sensirion.com/media/documents/296373BB/6203C5DF/Sensirion_Gas_Sensors_Datasheet_SGP40.pdf)
+- [SGP41 datasheet](https://sensirion.com/media/documents/5FE8673C/61E96F50/Sensirion_Gas_Sensors_Datasheet_SGP41.pdf)
+
+## Capabilities
+
+| Command                                   | Blocking  | Async |
+| ----------------------------------------- | --------- | ----- |
+| Execute conditioning (SGP41 only)         | ✅        | ✅    |
+| Measure raw signals                       | ✅        | ✅    |
+| Measure raw signals w/compensation        | ✅        | ✅    |
+| Raw / integer (no floating point) compensation | ✅   | ✅    |
+| Execute self test                         | ✅        | ✅    |
+| Disable heater                            | ✅        | ✅    |
+| Serial number                             | ✅        | ✅    |
+
+## Feature flags
+
+| Feature              | Default | Effect |
+| -------------------- | ------- | ------ |
+| `measurements`       | yes     | `Compensation::new` and the `measurements` crate it is built on. Turn it off to drop `measurements` and the `libm` it pulls in; `Compensation::from_milli` and `from_ticks` stay available, so a target without an FPU need not pay for one. |
+| `embedded-hal-async` | no      | The `asynchronous` module, mirroring `blocking` over `embedded-hal-async`. |
+| `log`                | no      | Bus tracing from `sensirion-core`. This crate logs nothing of its own. |
+
+## Variants
+
+The driver tracks which sensor it talks to in its type: `Sgp4x<I2C, D, Sgp41>` (the default) or
+`Sgp4x<I2C, D, Sgp40>`, for which `Sgp41Driver` and `Sgp40Driver` are aliases. The variant
+decides the command code, how long a measurement takes and how many signals come back — an
+SGP40 measurement yields `RawMeasurement::Partial` (VOC only), an SGP41 measurement
+`RawMeasurement::Full` (VOC and NOx). The SGP41-only conditioning command is not callable on an
+SGP40 driver, and `into_variant` converts between the two if a board can be populated with
+either sensor.
 
 ## Usage
 
 ```rust,no_run
-use sensirion_core::{Error};
-use sensirion_sgp4x::{blocking::Sgp4x, RawMeasurement};
+use sensirion_sgp4x::{blocking::Sgp41Driver, Compensation};
 use embedded_hal_mock::eh1::{delay::NoopDelay, i2c};
+use measurements::{Humidity, Temperature};
 
 fn main() {
-    // Create the I2C device from the chosen embedded-hal implementation, in this case embedded_hal_mock
-    let mut i2c = i2c::Mock::new(&[]);
+    // Create the I2C device from the chosen embedded-hal implementation,
+    // in this case embedded_hal_mock
+    let i2c = i2c::Mock::new(&[]);
 
-    // Create the sensor
-    let mut sensor = Sgp4x::new(i2c, NoopDelay::default());
+    // Create the sensor (or `Sgp40Driver::new(..)` for an SGP40, or
+    // `Sgp41Driver::new_with_address(i2c, 0x59, delay)` for a translated bus)
+    let mut sensor = Sgp41Driver::new(i2c, NoopDelay::new());
 
-    // Perform measurement
-    match sensor.execute_conditioning() {
-        Ok(RawMeasurement::Full{voc, nox}) => println!(
-            "Raw measurement: VOC({}), NOx({})",
-            voc,
-            nox
-        ),
-        _ => panic!(""),
+    // Check the hotplate and the MOx material before trusting a reading
+    let test = sensor.self_test().expect("Unable to run the self test");
+    assert!(test.passed(), "self test failed: {test}");
+
+    // The SGP41 wants 10 s of conditioning after power-up, ~50 ms per call
+    for _ in 0..200 {
+        sensor.execute_conditioning().expect("Unable to condition");
     }
+
+    // Measure with the default compensation of 50 %RH and 25 °C
+    let measurement = sensor.measure_raw_signals().expect("Unable to get measurement");
+    println!("VOC: {}, NOx: {:?}", measurement.voc(), measurement.nox());
+
+    // Or compensate with a reading from a nearby humidity sensor. Without
+    // floating point, `Compensation::from_milli(21_500, 43_000)` takes the
+    // same reading as thousandths of a degree / percent.
+    let compensation = Compensation::new(
+        Temperature::from_celsius(21.5),
+        Humidity::from_percent(43.0),
+    );
+    let measurement = sensor
+        .measure_raw_signals_with_compensation(compensation)
+        .expect("Unable to get measurement");
+    println!("VOC: {}", measurement.voc());
+
+    // Stop heating, then hand the bus back
+    sensor.heater_disable().expect("Unable to disable the heater");
+    let (_i2c, _delay) = sensor.release();
 }
 ```
