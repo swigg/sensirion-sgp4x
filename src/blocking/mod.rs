@@ -1,40 +1,36 @@
-use core::{fmt::Debug, marker::PhantomData, time::Duration};
-
-use bytes::{Buf, BytesMut};
-use embedded_hal::i2c::SevenBitAddress;
-use measurements::{Humidity, Temperature};
-use sensirion_core::{Error, blocking::SensirionI2c};
-
 use crate::{
-    DEFAULT_I2C_ADDRESS, DeviceVariant, RawMeasurement, Sgp40, Sgp41, TestResult, command::Command,
+    command::Command, Compensation, DeviceVariant, RawMeasurement, Sgp40, Sgp41, TestResult,
+    Variant, I2C_ADDRESS,
 };
+use core::{fmt, marker::PhantomData};
+use embedded_hal::i2c::SevenBitAddress;
+use sensirion_core::{blocking::SensirionI2c, Error};
 
-/// A blocking driver for the SGP4x device.
-#[derive(Debug, Default)]
-pub struct Sgp4x<I2C, A, D, V> {
+/// A blocking driver for the SGP4x.
+///
+/// `V` is the sensor being driven, either [`Sgp41`] (the default) or
+/// [`Sgp40`]. It decides the measurement command, how long the
+/// measurement takes and how many signals come back, so pick it when
+/// constructing the driver:
+///
+/// ```rust,no_run
+/// # use sensirion_sgp4x::{blocking::Sgp4x, Sgp40};
+/// # use embedded_hal_mock::eh1::{delay::NoopDelay, i2c};
+/// let sgp40: Sgp4x<_, _, Sgp40> = Sgp4x::new(i2c::Mock::new(&[]), NoopDelay::new());
+/// let (_i2c, _delay) = sgp40.release();
+/// ```
+///
+/// The SGP41's conditioning command is only available on
+/// `Sgp4x<_, _, Sgp41>`, so it cannot be sent to an SGP40 that would not
+/// understand it.
+pub struct Sgp4x<I2C, D, V = Sgp41> {
     i2c: I2C,
-    address: A,
+    address: SevenBitAddress,
     delay: D,
     variant: PhantomData<V>,
 }
 
-impl<I2C, A, D, V> Sgp4x<I2C, A, D, V>
-where
-    I2C: embedded_hal::i2c::I2c,
-    D: embedded_hal::delay::DelayNs,
-{
-    /// Transforms the driver into a different variant.
-    pub fn into_variant<T: DeviceVariant>(self) -> Sgp4x<I2C, A, D, T> {
-        Sgp4x::<I2C, A, D, T> {
-            i2c: self.i2c,
-            address: self.address,
-            delay: self.delay,
-            variant: PhantomData::default(),
-        }
-    }
-}
-
-impl<I2C, D, V> SensirionI2c<I2C, D> for Sgp4x<I2C, SevenBitAddress, D, V>
+impl<I2C, D, V> SensirionI2c<I2C, D> for Sgp4x<I2C, D, V>
 where
     I2C: embedded_hal::i2c::I2c,
     D: embedded_hal::delay::DelayNs,
@@ -44,7 +40,7 @@ where
         &mut self.i2c
     }
 
-    fn address(&mut self) -> SevenBitAddress {
+    fn address(&self) -> SevenBitAddress {
         self.address
     }
 
@@ -53,504 +49,442 @@ where
     }
 }
 
-impl<I2C, D> Sgp4x<I2C, SevenBitAddress, D, Sgp41>
-where
-    I2C: embedded_hal::i2c::I2c,
-    D: embedded_hal::delay::DelayNs,
-    u16: From<Command<Sgp41>>,
-    Duration: From<Command<Sgp41>>,
-{
-    /// Initiates the conditioning process for the device.
-    pub fn execute_conditioning(&mut self) -> Result<RawMeasurement, Error<I2C::Error>> {
-        let mut buffer = BytesMut::with_capacity(3);
-        buffer.resize(3, 0);
+/// A blocking driver for an SGP40.
+///
+/// Spelling the variant out as a type lets `new` infer it:
+/// `Sgp40Driver::new(i2c, delay)`. The `V = Sgp41` default on [`Sgp4x`] only
+/// applies in type position, not to inference.
+pub type Sgp40Driver<I2C, D> = Sgp4x<I2C, D, Sgp40>;
 
-        self.read_command_with_args(
-            Command::<Sgp41>::ExecuteConditioning,
-            Some(&[0x8000, 0x6666]),
-            &mut buffer,
-        )
-        .map(RawMeasurement::from)
-    }
+/// Blocking driver for an SGP41, the shape [`Sgp4x`] defaults to.
+pub type Sgp41Driver<I2C, D> = Sgp4x<I2C, D, Sgp41>;
 
-    /// Performs a measurement of raw signals without humidity compensation.
-    pub fn measure_raw_signals(&mut self) -> Result<RawMeasurement, Error<I2C::Error>> {
-        let mut buffer = BytesMut::with_capacity(6);
-        buffer.resize(6, 0);
-
-        self.read_command_with_args(
-            Command::<Sgp41>::MeasureRawSignal,
-            Some(&[0x8000, 0x6666]),
-            &mut buffer,
-        )
-        .map(RawMeasurement::from)
-    }
-
-    /// Performs a measurement of raw signals with humidity compensation.
-    pub fn measure_raw_signals_with_compensation(
-        &mut self,
-        temperature: Temperature,
-        humidity: Humidity,
-    ) -> Result<RawMeasurement, Error<I2C::Error>> {
-        let mut buffer = BytesMut::with_capacity(6);
-        buffer.resize(6, 0);
-
-        let temperature_bytes =
-            (((temperature.as_celsius() + 45.0) * u16::MAX as f64) / 175.0) as u16;
-        let humidity_bytes = ((humidity.as_percent() * u16::MAX as f64) / 100.0) as u16;
-
-        self.read_command_with_args(
-            Command::<Sgp41>::MeasureRawSignalWithCompensation(temperature, humidity),
-            Some(&[temperature_bytes, humidity_bytes]),
-            &mut buffer,
-        )
-        .map(RawMeasurement::from)
+impl<I2C, D, V: DeviceVariant> fmt::Debug for Sgp4x<I2C, D, V> {
+    /// Reports the address and the variant. The bus and delay providers are
+    /// left out deliberately, so that printing a driver does not require
+    /// `I2C: Debug`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Sgp4x")
+            .field("address", &self.address)
+            .field("variant", &V::VARIANT)
+            .finish_non_exhaustive()
     }
 }
 
-impl<I2C, D> Sgp4x<I2C, SevenBitAddress, D, Sgp40>
-where
-    I2C: embedded_hal::i2c::I2c,
-    D: embedded_hal::delay::DelayNs,
-    u16: From<Command<Sgp40>>,
-    Duration: From<Command<Sgp40>>,
-{
-    /// Performs a measurement of raw signals without humidity compensation.
-    pub fn measure_raw_signals(&mut self) -> Result<RawMeasurement, Error<I2C::Error>> {
-        let mut buffer = BytesMut::with_capacity(6);
-        buffer.resize(3, 0);
-
-        self.read_command_with_args(
-            Command::<Sgp40>::MeasureRawSignal,
-            Some(&[0x8000, 0x6666]),
-            &mut buffer,
-        )
-        .map(RawMeasurement::from)
+impl<I2C, D, V: DeviceVariant> Sgp4x<I2C, D, V> {
+    /// Releases the I2C bus and delay provider.
+    pub fn release(self) -> (I2C, D) {
+        (self.i2c, self.delay)
     }
 
-    /// Performs a measurement of raw signals with humidity compensation.
-    pub fn measure_raw_signals_with_compensation(
-        &mut self,
-        temperature: Temperature,
-        humidity: Humidity,
-    ) -> Result<RawMeasurement, Error<I2C::Error>> {
-        let mut buffer = BytesMut::with_capacity(6);
-        buffer.resize(3, 0);
-
-        let temperature_bytes =
-            (((temperature.as_celsius() + 45.0) * u16::MAX as f64) / 175.0) as u16;
-        let humidity_bytes = ((humidity.as_percent() * u16::MAX as f64) / 100.0) as u16;
-
-        self.read_command_with_args(
-            Command::<Sgp40>::MeasureRawSignalWithCompensation(temperature, humidity),
-            Some(&[temperature_bytes, humidity_bytes]),
-            &mut buffer,
-        )
-        .map(RawMeasurement::from)
+    /// Reinterprets the driver as talking to a different sensor in the
+    /// family, keeping the bus, the address and the delay provider.
+    pub fn into_variant<W: DeviceVariant>(self) -> Sgp4x<I2C, D, W> {
+        Sgp4x {
+            i2c: self.i2c,
+            address: self.address,
+            delay: self.delay,
+            variant: PhantomData,
+        }
     }
 }
 
-impl<I2C, D, V> Sgp4x<I2C, SevenBitAddress, D, V>
+impl<I2C, D, V> Sgp4x<I2C, D, V>
 where
     I2C: embedded_hal::i2c::I2c,
     D: embedded_hal::delay::DelayNs,
     V: DeviceVariant,
-    u16: From<Command<V>>,
-    Duration: From<Command<V>>,
 {
-    /// Creates a new instance of the SGP4x device driver.
+    /// Instantiate a new blocking SGP4x device driver at
+    /// [`I2C_ADDRESS`].
     pub fn new(i2c: I2C, delay: D) -> Self {
-        Self::new_with_variant::<Sgp41>(i2c, delay)
+        Self::new_with_address(i2c, I2C_ADDRESS, delay)
     }
 
-    /// Creates a new instance of the SGP4x device driver with a specific variant.
-    pub fn new_with_variant<T: DeviceVariant>(i2c: I2C, delay: D) -> Self {
+    /// Instantiate a new blocking SGP4x device driver at a raw 7-bit
+    /// address, for buses that translate addresses.
+    pub fn new_with_address(i2c: I2C, address: SevenBitAddress, delay: D) -> Self {
         Self {
-            address: DEFAULT_I2C_ADDRESS,
             i2c,
+            address,
             delay,
-            variant: PhantomData::default(),
+            variant: PhantomData,
         }
     }
 
-    /// Executes the device's built-in self-test.
-    pub fn self_test(&mut self) -> Result<TestResult, Error<I2C::Error>> {
-        let mut test_result = BytesMut::with_capacity(8);
-        test_result.resize(3, 0);
-
-        self.read_command(Command::ExecuteSelfTest, &mut test_result)
-            .map(|test_result| {
-                TestResult::from_bits_retain(test_result.get(0..2).unwrap().get_u16())
-            })
+    /// Measure the raw signal(s) using the datasheet's default compensation
+    /// of 50 %RH and 25 °C.
+    ///
+    /// An SGP40 returns [`RawMeasurement::Partial`], an SGP41
+    /// [`RawMeasurement::Full`]. The sensor keeps heating after a
+    /// measurement; call [`heater_disable`](Self::heater_disable) when done.
+    pub fn measure_raw_signals(&mut self) -> Result<RawMeasurement, Error<I2C::Error>> {
+        self.measure_raw_signals_with_compensation(Compensation::DEFAULT)
     }
 
-    /// Disables the device's heater and stops measurements.
+    /// Measure the raw signal(s), compensated against an ambient humidity
+    /// and temperature from another sensor.
+    ///
+    /// An SGP40 returns [`RawMeasurement::Partial`], an SGP41
+    /// [`RawMeasurement::Full`]. The sensor keeps heating after a
+    /// measurement; call [`heater_disable`](Self::heater_disable) when done.
+    pub fn measure_raw_signals_with_compensation(
+        &mut self,
+        compensation: Compensation,
+    ) -> Result<RawMeasurement, Error<I2C::Error>> {
+        let command = Command::MeasureRawSignals(V::VARIANT);
+        match V::VARIANT {
+            Variant::Sgp40 => {
+                let mut buffer = [0u8; 3];
+                self.read_command_with_args(command, &compensation.args(), &mut buffer)?;
+                Ok(RawMeasurement::from_voc_word(&buffer))
+            }
+            Variant::Sgp41 => {
+                let mut buffer = [0u8; 6];
+                self.read_command_with_args(command, &compensation.args(), &mut buffer)?;
+                Ok(RawMeasurement::from_voc_nox_words(&buffer))
+            }
+        }
+    }
+
+    /// Run the built-in self test of the hotplate and the MOx material.
+    ///
+    /// The result is a set of failure flags; an empty set means the sensor
+    /// passed (see [`TestResult::passed`]). Only the SGP41 says which pixel
+    /// failed; an SGP40 reports a plain pass or fail.
+    pub fn self_test(&mut self) -> Result<TestResult, Error<I2C::Error>> {
+        let mut buffer = [0u8; 3];
+        self.read_command(Command::ExecuteSelfTest, &mut buffer)?;
+        Ok(TestResult::from_words(V::VARIANT, &buffer))
+    }
+
+    /// Turn the hotplate off and return the sensor to idle, which is where it
+    /// belongs between measurements: the heater is what makes the SGP4x draw
+    /// current.
     pub fn heater_disable(&mut self) -> Result<(), Error<I2C::Error>> {
         self.write_command(Command::HeaterDisable)
     }
 
-    /// Retrieves the device's serial number.
-    pub fn serial_number_fetch(&mut self) -> Result<u64, Error<I2C::Error>> {
-        let mut serial_number = BytesMut::with_capacity(9);
-        serial_number.resize(9, 0);
+    /// Read the sensor's unique 48-bit serial number.
+    pub fn serial_number(&mut self) -> Result<u64, Error<I2C::Error>> {
+        let mut buffer = [0u8; 9];
+        self.read_command(Command::SerialNumberFetch, &mut buffer)?;
+        Ok(u64::from_be_bytes([
+            0, 0, buffer[0], buffer[1], buffer[3], buffer[4], buffer[6], buffer[7],
+        ]))
+    }
+}
 
-        self.read_command(Command::SerialNumberFetch, &mut serial_number)
-            .map(|serial_number| {
-                u64::from_be_bytes([
-                    0,
-                    0,
-                    serial_number[0],
-                    serial_number[1],
-                    serial_number[3],
-                    serial_number[4],
-                    serial_number[6],
-                    serial_number[7],
-                ])
-            })
+impl<I2C, D> Sgp4x<I2C, D, Sgp41>
+where
+    I2C: embedded_hal::i2c::I2c,
+    D: embedded_hal::delay::DelayNs,
+{
+    /// Condition the VOC pixel by running it at the NOx pixel's operating
+    /// temperature, returning the VOC raw signal.
+    ///
+    /// The datasheet asks for this to be run for 10 s after power-up, and
+    /// never longer, before switching to
+    /// [`measure_raw_signals`](Self::measure_raw_signals): call it in a loop
+    /// (each call takes ~50 ms) for that first 10 s. The command always
+    /// carries the default compensation parameters.
+    pub fn execute_conditioning(&mut self) -> Result<RawMeasurement, Error<I2C::Error>> {
+        let mut buffer = [0u8; 3];
+        self.read_command_with_args(
+            Command::ExecuteConditioning,
+            &Compensation::DEFAULT.args(),
+            &mut buffer,
+        )?;
+        Ok(RawMeasurement::from_voc_word(&buffer))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use core::u16;
-
-    use crate::{Sgp40, Sgp41};
-    use assert_matches::assert_matches;
-    use bytes::BufMut;
-
     use super::*;
+    use crate::{sgp40_self_test_response, word_with_crc};
+    use assert_matches::assert_matches;
+    use embedded_hal::i2c::{ErrorKind, NoAcknowledgeSource};
+    use embedded_hal_mock::eh1::{
+        delay::{CheckedDelay, Transaction as DelayTransaction},
+        i2c::{Mock as I2cMock, Transaction},
+    };
+    use sensirion_core::SensirionCommand;
 
-    use embedded_hal_mock::eh1::{delay::NoopDelay, i2c::Transaction};
-    use measurements::{Humidity, Temperature};
+    type TestDevice<'a, V> = Sgp4x<&'a mut I2cMock, &'a mut CheckedDelay, V>;
 
-    fn create_i2c<V, T>(expectations: &[Transaction], action: T)
-    where
-        T: FnOnce(Sgp4x<&mut embedded_hal_mock::common::Generic<Transaction>, u8, NoopDelay, V>),
-        V: DeviceVariant,
-        u16: From<Command<V>>,
-        Duration: From<Command<V>>,
-    {
-        let mut i2c_mock = embedded_hal_mock::eh1::i2c::Mock::new(expectations);
-        let device = create_device(&mut i2c_mock);
-        action(device);
-        i2c_mock.done();
+    /// Run `action` against a driver backed by mocks that verify both the bus
+    /// traffic and every delay the driver performs.
+    fn run<V: DeviceVariant, T: FnOnce(TestDevice<V>)>(
+        i2c_expectations: &[Transaction],
+        delay_expectations: &[DelayTransaction],
+        action: T,
+    ) {
+        let mut i2c = I2cMock::new(i2c_expectations);
+        let mut delay = CheckedDelay::new(delay_expectations);
+        action(Sgp4x::new(&mut i2c, &mut delay));
+        i2c.done();
+        delay.done();
     }
 
-    fn create_device<V>(
-        i2c: &mut embedded_hal_mock::common::Generic<Transaction>,
-    ) -> Sgp4x<&mut embedded_hal_mock::common::Generic<Transaction>, u8, NoopDelay, V>
-    where
-        V: DeviceVariant,
-        u16: From<Command<V>>,
-        Duration: From<Command<V>>,
-    {
-        Sgp4x::new_with_variant::<V>(i2c, NoopDelay::default())
+    fn write(command: Command, args: &[u16]) -> Transaction {
+        let mut bytes = command.code().to_be_bytes().to_vec();
+        args.iter()
+            .for_each(|&arg| bytes.extend(word_with_crc(arg)));
+        Transaction::write(I2C_ADDRESS, bytes)
     }
 
-    #[test]
-    fn test_new() {
-        create_i2c::<Sgp40, _>(&[], |sht3x| {
-            #[cfg(feature = "log")]
-            log::info!("Address {}", sht3x.address);
-        });
+    fn read(words: &[u16]) -> Transaction {
+        let bytes: Vec<u8> = words.iter().flat_map(|&word| word_with_crc(word)).collect();
+        Transaction::read(I2C_ADDRESS, bytes)
     }
 
-    #[test]
-    fn test_heater_disable() {
-        let expectations = [Transaction::write(
-            DEFAULT_I2C_ADDRESS,
-            u16::from(Command::<Sgp40>::HeaterDisable)
-                .to_be_bytes()
-                .to_vec(),
-        )];
+    fn wait_ms(milliseconds: u32) -> DelayTransaction {
+        DelayTransaction::delay_ns(milliseconds * 1_000_000)
+    }
 
-        create_i2c::<Sgp40, _>(&expectations, |mut device| {
-            assert!(device.heater_disable().is_ok());
-        });
+    fn nack() -> ErrorKind {
+        ErrorKind::NoAcknowledge(NoAcknowledgeSource::Address)
     }
 
     #[test]
-    fn test_serial_number_fetch() {
-        let raw_serial_number = 128;
-        let mut serial_number = BytesMut::with_capacity(9);
-        for x in 0..3 {
-            let put_number = match x {
-                2 => raw_serial_number,
-                _ => 0,
-            } as u16;
-            serial_number.put_u16(put_number);
-            serial_number.put_u8(sensirion_i2c::crc8::calculate(
-                &put_number.to_be_bytes().to_vec(),
-            ));
-        }
-
-        let expectations = [
-            Transaction::write(
-                DEFAULT_I2C_ADDRESS,
-                u16::from(Command::<Sgp40>::SerialNumberFetch)
-                    .to_be_bytes()
-                    .to_vec(),
-            ),
-            Transaction::read(DEFAULT_I2C_ADDRESS, serial_number.to_vec()),
-        ];
-
-        create_i2c::<Sgp40, _>(&expectations, move |mut device| {
-            assert_eq!(device.serial_number_fetch().unwrap(), raw_serial_number);
-        });
+    fn test_new_uses_the_default_address() {
+        run::<Sgp41, _>(
+            &[write(Command::HeaterDisable, &[])],
+            &[wait_ms(1)],
+            |mut device| device.heater_disable().unwrap(),
+        );
     }
 
     #[test]
-    fn test_execute_self_test() {
-        let mut test_results = BytesMut::with_capacity(3);
-        test_results.put_u16(u16::MAX);
-        test_results.put_u8(sensirion_i2c::crc8::calculate(
-            &u16::MAX.to_be_bytes().to_vec(),
-        ));
+    fn test_new_accepts_raw_address() {
+        let mut i2c = I2cMock::new(&[Transaction::write(0x58, vec![0x36, 0x15])]);
+        let mut delay = CheckedDelay::new(&[wait_ms(1)]);
+        let mut device: Sgp4x<_, _, Sgp41> = Sgp4x::new_with_address(&mut i2c, 0x58, &mut delay);
+        device.heater_disable().unwrap();
+        let (i2c, delay) = device.release();
+        i2c.done();
+        delay.done();
+    }
 
-        let expectations = [
-            Transaction::write(
-                DEFAULT_I2C_ADDRESS,
-                u16::from(Command::<Sgp40>::ExecuteSelfTest)
-                    .to_be_bytes()
-                    .to_vec(),
-            ),
-            Transaction::read(DEFAULT_I2C_ADDRESS, test_results.to_vec()),
-        ];
+    #[test]
+    fn test_serial_number() {
+        run::<Sgp40, _>(
+            &[
+                write(Command::SerialNumberFetch, &[]),
+                read(&[0x0001, 0x2345, 0x6789]),
+            ],
+            &[wait_ms(1)],
+            |mut device| assert_eq!(device.serial_number().unwrap(), 0x0001_2345_6789),
+        );
+    }
 
-        create_i2c::<Sgp40, _>(&expectations, move |mut device| {
-            assert_eq!(
-                device.self_test().unwrap(),
-                TestResult::from_bits_retain(u16::MAX)
-            );
-        });
+    #[test]
+    fn test_self_test_passed() {
+        run::<Sgp41, _>(
+            &[
+                write(Command::ExecuteSelfTest, &[]),
+                Transaction::read(I2C_ADDRESS, TestResult::empty().into()),
+            ],
+            &[wait_ms(320)],
+            |mut device| assert!(device.self_test().unwrap().passed()),
+        );
+    }
+
+    #[test]
+    fn test_self_test_reports_failures() {
+        let failures = TestResult::VOC_FAILURE | TestResult::NOX_FAILURE;
+        run::<Sgp41, _>(
+            &[
+                write(Command::ExecuteSelfTest, &[]),
+                Transaction::read(I2C_ADDRESS, failures.into()),
+            ],
+            &[wait_ms(320)],
+            |mut device| {
+                let result = device.self_test().unwrap();
+                assert!(!result.passed());
+                assert!(result.voc_failure());
+                assert!(result.nox_failure());
+            },
+        );
+    }
+
+    #[test]
+    fn test_sgp40_self_test() {
+        // The SGP40 reports pass or fail in the high byte, not per-pixel bits.
+        run::<Sgp40, _>(
+            &[
+                write(Command::ExecuteSelfTest, &[]),
+                Transaction::read(I2C_ADDRESS, sgp40_self_test_response(true)),
+            ],
+            &[wait_ms(320)],
+            |mut device| assert!(device.self_test().unwrap().passed()),
+        );
+
+        run::<Sgp40, _>(
+            &[
+                write(Command::ExecuteSelfTest, &[]),
+                Transaction::read(I2C_ADDRESS, sgp40_self_test_response(false)),
+            ],
+            &[wait_ms(320)],
+            |mut device| {
+                let result = device.self_test().unwrap();
+                assert!(!result.passed());
+                assert!(result.voc_failure());
+            },
+        );
     }
 
     #[test]
     fn test_sgp40_measure_raw_signals() {
-        let mut raw_signals = BytesMut::with_capacity(3);
-        raw_signals.put_u16(44);
-        raw_signals.put_u8(sensirion_i2c::crc8::calculate(
-            &44u16.to_be_bytes().to_vec(),
-        ));
-
-        let mut expected = BytesMut::with_capacity(8);
-        expected.put_u16(u16::from(Command::<Sgp40>::MeasureRawSignal));
-        expected.put_u16(0x8000);
-        expected.put_u8(sensirion_i2c::crc8::calculate(
-            &(0x8000 as u16).to_be_bytes().to_vec(),
-        ));
-        expected.put_u16(0x6666);
-        expected.put_u8(sensirion_i2c::crc8::calculate(
-            &(0x6666 as u16).to_be_bytes().to_vec(),
-        ));
-
-        let expectations = [
-            Transaction::write(DEFAULT_I2C_ADDRESS, expected.to_vec()),
-            Transaction::read(DEFAULT_I2C_ADDRESS, raw_signals.to_vec()),
-        ];
-
-        create_i2c::<Sgp40, _>(&expectations, move |mut device| {
-            assert_matches!(
-                device.measure_raw_signals(),
-                Ok(RawMeasurement::Partial { voc: 44 })
-            );
-        });
+        run::<Sgp40, _>(
+            &[
+                write(
+                    Command::MeasureRawSignals(Variant::Sgp40),
+                    &[0x8000, 0x6666],
+                ),
+                read(&[44]),
+            ],
+            // The SGP40 heats one pixel, so 30 ms rather than the SGP41's 50.
+            &[wait_ms(30)],
+            |mut device| {
+                assert_matches!(
+                    device.measure_raw_signals(),
+                    Ok(RawMeasurement::Partial { voc: 44 })
+                )
+            },
+        );
     }
 
     #[test]
     fn test_sgp41_measure_raw_signals() {
-        let mut raw_signals = BytesMut::with_capacity(3);
-        raw_signals.put_u16(44);
-        raw_signals.put_u8(sensirion_i2c::crc8::calculate(
-            &44u16.to_be_bytes().to_vec(),
-        ));
-        raw_signals.put_u16(66);
-        raw_signals.put_u8(sensirion_i2c::crc8::calculate(
-            &66u16.to_be_bytes().to_vec(),
-        ));
-
-        let mut expected = BytesMut::with_capacity(8);
-        expected.put_u16(u16::from(Command::<Sgp41>::MeasureRawSignal));
-        expected.put_u16(0x8000);
-        expected.put_u8(sensirion_i2c::crc8::calculate(
-            &(0x8000 as u16).to_be_bytes().to_vec(),
-        ));
-        expected.put_u16(0x6666);
-        expected.put_u8(sensirion_i2c::crc8::calculate(
-            &(0x6666 as u16).to_be_bytes().to_vec(),
-        ));
-
-        let expectations = [
-            Transaction::write(DEFAULT_I2C_ADDRESS, expected.to_vec()),
-            Transaction::read(DEFAULT_I2C_ADDRESS, raw_signals.to_vec()),
-        ];
-
-        create_i2c::<Sgp41, _>(&expectations, move |mut device| {
-            assert_matches!(
-                device.measure_raw_signals(),
-                Ok(RawMeasurement::Full { voc: 44, nox: 66 })
-            );
-        });
+        run::<Sgp41, _>(
+            &[
+                write(
+                    Command::MeasureRawSignals(Variant::Sgp41),
+                    &[0x8000, 0x6666],
+                ),
+                read(&[44, 66]),
+            ],
+            &[wait_ms(50)],
+            |mut device| {
+                assert_matches!(
+                    device.measure_raw_signals(),
+                    Ok(RawMeasurement::Full { voc: 44, nox: 66 })
+                )
+            },
+        );
     }
 
     #[test]
-    fn test_sgp40_measure_raw_signals_with_compensation() {
-        let temperature = Temperature::from_celsius(50.0);
-        let temperature_bytes =
-            (((temperature.as_celsius() + 45.0) * u16::MAX as f64) / 175.0) as u16;
-        let humidity = Humidity::from_percent(50.0);
-        let humidity_bytes = ((humidity.as_percent() * u16::MAX as f64) / 100.0) as u16;
-
-        let mut expected = BytesMut::with_capacity(8);
-        expected.put_u16(u16::from(
-            Command::<Sgp40>::MeasureRawSignalWithCompensation(temperature, humidity),
-        ));
-        expected.put_u16(temperature_bytes);
-        expected.put_u8(sensirion_i2c::crc8::calculate(
-            &temperature_bytes.to_be_bytes(),
-        ));
-        expected.put_u16(humidity_bytes);
-        expected.put_u8(sensirion_i2c::crc8::calculate(
-            &humidity_bytes.to_be_bytes(),
-        ));
-
-        let mut raw_signals = BytesMut::with_capacity(3);
-        raw_signals.put_u16(44);
-        raw_signals.put_u8(sensirion_i2c::crc8::calculate(
-            &44u16.to_be_bytes().to_vec(),
-        ));
-
-        let expectations = [
-            Transaction::write(DEFAULT_I2C_ADDRESS, expected.to_vec()),
-            Transaction::read(DEFAULT_I2C_ADDRESS, raw_signals.to_vec()),
-        ];
-
-        create_i2c::<Sgp40, _>(&expectations, move |mut device| {
-            assert_matches!(
-                device.measure_raw_signals_with_compensation(temperature, humidity),
-                Ok(RawMeasurement::Partial { voc: 44 })
-            );
-        });
+    fn test_measure_raw_signals_with_compensation_sends_humidity_first() {
+        let compensation = Compensation::from_milli(50_000, 50_000);
+        run::<Sgp41, _>(
+            &[
+                write(
+                    Command::MeasureRawSignals(Variant::Sgp41),
+                    // Relative humidity precedes temperature on the wire.
+                    &[
+                        compensation.humidity_ticks(),
+                        compensation.temperature_ticks(),
+                    ],
+                ),
+                read(&[44, 66]),
+            ],
+            &[wait_ms(50)],
+            |mut device| {
+                assert_matches!(
+                    device.measure_raw_signals_with_compensation(compensation),
+                    Ok(RawMeasurement::Full { voc: 44, nox: 66 })
+                )
+            },
+        );
     }
 
     #[test]
-    fn test_sgp41_measure_raw_signals_with_compensation() {
-        let temperature = Temperature::from_celsius(50.0);
-        let temperature_bytes =
-            (((temperature.as_celsius() + 45.0) * u16::MAX as f64) / 175.0) as u16;
-        let humidity = Humidity::from_percent(50.0);
-        let humidity_bytes = ((humidity.as_percent() * u16::MAX as f64) / 100.0) as u16;
+    fn test_measure_raw_signals_bad_crc() {
+        let mut response: Vec<u8> = RawMeasurement::Partial { voc: 44 }.into();
+        response[2] ^= 0xff;
+        run::<Sgp40, _>(
+            &[
+                write(
+                    Command::MeasureRawSignals(Variant::Sgp40),
+                    &[0x8000, 0x6666],
+                ),
+                Transaction::read(I2C_ADDRESS, response),
+            ],
+            &[wait_ms(30)],
+            |mut device| assert_matches!(device.measure_raw_signals(), Err(Error::Crc)),
+        );
+    }
 
-        let mut expected = BytesMut::with_capacity(8);
-        expected.put_u16(u16::from(
-            Command::<Sgp41>::MeasureRawSignalWithCompensation(temperature, humidity),
-        ));
-        expected.put_u16(temperature_bytes);
-        expected.put_u8(sensirion_i2c::crc8::calculate(
-            &temperature_bytes.to_be_bytes(),
-        ));
-        expected.put_u16(humidity_bytes);
-        expected.put_u8(sensirion_i2c::crc8::calculate(
-            &humidity_bytes.to_be_bytes(),
-        ));
-
-        let mut raw_signals = BytesMut::with_capacity(3);
-        raw_signals.put_u16(44);
-        raw_signals.put_u8(sensirion_i2c::crc8::calculate(
-            &44u16.to_be_bytes().to_vec(),
-        ));
-        raw_signals.put_u16(66);
-        raw_signals.put_u8(sensirion_i2c::crc8::calculate(
-            &66u16.to_be_bytes().to_vec(),
-        ));
-
-        let expectations = [
-            Transaction::write(DEFAULT_I2C_ADDRESS, expected.to_vec()),
-            Transaction::read(DEFAULT_I2C_ADDRESS, raw_signals.to_vec()),
-        ];
-
-        create_i2c::<Sgp41, _>(&expectations, move |mut device| {
-            assert_matches!(
-                device.measure_raw_signals_with_compensation(temperature, humidity),
-                Ok(RawMeasurement::Full { voc: 44, nox: 66 })
-            );
-        });
+    #[test]
+    fn test_measure_raw_signals_nack() {
+        run::<Sgp41, _>(
+            &[write(
+                Command::MeasureRawSignals(Variant::Sgp41),
+                &[0x8000, 0x6666],
+            )
+            .with_error(nack())],
+            // The write failed, so the driver must not wait out the
+            // measurement.
+            &[],
+            |mut device| {
+                assert_matches!(
+                    device.measure_raw_signals(),
+                    Err(Error::I2c(ErrorKind::NoAcknowledge(
+                        NoAcknowledgeSource::Address
+                    )))
+                )
+            },
+        );
     }
 
     #[test]
     fn test_sgp41_execute_conditioning() {
-        let mut raw_signals = BytesMut::with_capacity(3);
-        raw_signals.put_u16(44);
-        raw_signals.put_u8(sensirion_i2c::crc8::calculate(
-            &44u16.to_be_bytes().to_vec(),
-        ));
-
-        let mut expected = BytesMut::with_capacity(8);
-        expected.put_u16(u16::from(Command::<Sgp41>::ExecuteConditioning));
-        expected.put_u16(0x8000);
-        expected.put_u8(sensirion_i2c::crc8::calculate(
-            &(0x8000 as u16).to_be_bytes().to_vec(),
-        ));
-        expected.put_u16(0x6666);
-        expected.put_u8(sensirion_i2c::crc8::calculate(
-            &(0x6666 as u16).to_be_bytes().to_vec(),
-        ));
-
-        let expectations = [
-            Transaction::write(DEFAULT_I2C_ADDRESS, expected.to_vec()),
-            Transaction::read(DEFAULT_I2C_ADDRESS, raw_signals.to_vec()),
-        ];
-
-        create_i2c::<Sgp41, _>(&expectations, move |mut device| {
-            assert_matches!(
-                device.execute_conditioning(),
-                Ok(RawMeasurement::Partial { voc: 44 })
-            );
-        });
+        run::<Sgp41, _>(
+            &[
+                write(Command::ExecuteConditioning, &[0x8000, 0x6666]),
+                read(&[44]),
+            ],
+            &[wait_ms(50)],
+            |mut device| {
+                assert_matches!(
+                    device.execute_conditioning(),
+                    Ok(RawMeasurement::Partial { voc: 44 })
+                )
+            },
+        );
     }
 
     #[test]
     fn test_into_variant() {
-        let mut raw_signals = BytesMut::with_capacity(3);
-        raw_signals.put_u16(44);
-        raw_signals.put_u8(sensirion_i2c::crc8::calculate(
-            &44u16.to_be_bytes().to_vec(),
-        ));
-        raw_signals.put_u16(66);
-        raw_signals.put_u8(sensirion_i2c::crc8::calculate(
-            &66u16.to_be_bytes().to_vec(),
-        ));
+        run::<Sgp41, _>(
+            &[
+                write(
+                    Command::MeasureRawSignals(Variant::Sgp41),
+                    &[0x8000, 0x6666],
+                ),
+                read(&[44, 66]),
+                write(
+                    Command::MeasureRawSignals(Variant::Sgp40),
+                    &[0x8000, 0x6666],
+                ),
+                read(&[44]),
+            ],
+            &[wait_ms(50), wait_ms(30)],
+            |mut device| {
+                assert_matches!(
+                    device.measure_raw_signals(),
+                    Ok(RawMeasurement::Full { voc: 44, nox: 66 })
+                );
 
-        let mut expected = BytesMut::with_capacity(8);
-        expected.put_u16(u16::from(Command::<Sgp41>::MeasureRawSignal));
-        expected.put_u16(0x8000);
-        expected.put_u8(sensirion_i2c::crc8::calculate(
-            &(0x8000 as u16).to_be_bytes().to_vec(),
-        ));
-        expected.put_u16(0x6666);
-        expected.put_u8(sensirion_i2c::crc8::calculate(
-            &(0x6666 as u16).to_be_bytes().to_vec(),
-        ));
-
-        let expectations = [
-            Transaction::write(DEFAULT_I2C_ADDRESS, expected.to_vec()),
-            Transaction::read(DEFAULT_I2C_ADDRESS, raw_signals.to_vec()),
-            Transaction::write(DEFAULT_I2C_ADDRESS, expected.to_vec()),
-            Transaction::read(DEFAULT_I2C_ADDRESS, raw_signals[0..3].to_vec()),
-        ];
-
-        create_i2c::<Sgp41, _>(&expectations, move |mut device| {
-            assert_matches!(
-                device.measure_raw_signals(),
-                Ok(RawMeasurement::Full { voc: 44, nox: 66 })
-            );
-
-            // convert into Sgp40
-            let mut new_device = device.into_variant::<Sgp40>();
-            assert_matches!(
-                new_device.measure_raw_signals(),
-                Ok(RawMeasurement::Partial { voc: 44 })
-            );
-        });
+                let mut device = device.into_variant::<Sgp40>();
+                assert_matches!(
+                    device.measure_raw_signals(),
+                    Ok(RawMeasurement::Partial { voc: 44 })
+                );
+            },
+        );
     }
 }
