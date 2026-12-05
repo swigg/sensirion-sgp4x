@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+Datasheet conformance fixes, checked against the SGP40 and SGP41 datasheets,
+Sensirion's reference C drivers and ESPHome's `sgp4x` component.
+
+- `TestResult::passed` now looks only at bits 0 and 1 of an SGP41 self test,
+  as the datasheet specifies. Bits 2 and 3 are still kept, now readable via
+  `TestResult::undefined_bits`, because Sensirion's reference driver documents
+  all four low bits as results; previously any of them set failed the test.
+  The high byte is ignored for any value, not only 0xd4.
+- Compensation conversions round to the nearest tick instead of truncating,
+  so 50 %RH / 25 °C produce exactly the datasheet's 0x8000 / 0x6666 and
+  `Compensation::from_milli(25_000, 50_000) == Compensation::DEFAULT`.
+- Measurement and conditioning reads are retried once, 5 ms later, if the
+  sensor NACKs them because it is still busy, as the datasheet's polling
+  guidance allows. `sensirion-i2c` is now a direct dependency for this.
+- The README's conditioning example ran 200 back-to-back calls, which
+  overshoots the datasheet's 10 s maximum. It now conditions once a second,
+  ten times, like Sensirion's reference driver.
+- Documented that an SGP41 must be conditioned again after `heater_disable`,
+  the cost of turning the heater off, the 0.6 ms power-up time, and discarding
+  the first reading when not using the Gas Index Algorithm.
+
 ## 0.2.0 - 2026-12-04
 
 First tagged release. The version starts at 0.2.0 rather than 0.1.0 to line

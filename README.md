@@ -16,7 +16,13 @@ The SGP4x family of digital gas sensors, including the SGP40 and SGP41, is desig
 > The sensor returns *raw signals*, not an air quality index. Converting them to the VOC and NOx indexes the datasheet talks about takes Sensirion's Gas Index Algorithm, which is deliberately out of scope here: it is stateful signal processing, not a bus driver. Use [`gas-index-algorithm`](https://crates.io/crates/gas-index-algorithm) (an unofficial `no_std` Rust port) or bind Sensirion's own [C implementation](https://github.com/Sensirion/gas-index-algorithm).
 
 > [!NOTE]
-> The hotplate keeps heating after a measurement, and it is what makes the SGP4x draw current. Call `heater_disable` once you are done measuring.
+> The hotplate keeps heating after a measurement, and it is what makes the SGP4x draw current. `heater_disable` returns the sensor to idle, but it is not free: an SGP41 has to be conditioned again before its next measurement, and Sensirion recommends measuring about once a second with the heater left on, which spares the NOx signal a long run-in.
+
+### Start-up
+
+- Allow the sensor 0.6 ms after power-up before the first command.
+- An SGP41 needs conditioning after every power-up and every `heater_disable`: about 10 s, **never longer**, which can damage the sensing material. See the loop in the example below.
+- If you are not feeding the Gas Index Algorithm, discard the first reading of each signal.
 
 - [SGP40 datasheet](https://sensirion.com/media/documents/296373BB/6203C5DF/Sensirion_Gas_Sensors_Datasheet_SGP40.pdf)
 - [SGP41 datasheet](https://sensirion.com/media/documents/5FE8673C/61E96F50/Sensirion_Gas_Sensors_Datasheet_SGP41.pdf)
@@ -55,6 +61,7 @@ either sensor.
 
 ```rust,no_run
 use sensirion_sgp4x::{blocking::Sgp41Driver, Compensation};
+use embedded_hal::delay::DelayNs;
 use embedded_hal_mock::eh1::{delay::NoopDelay, i2c};
 use measurements::{Humidity, Temperature};
 
@@ -71,9 +78,14 @@ fn main() {
     let test = sensor.self_test().expect("Unable to run the self test");
     assert!(test.passed(), "self test failed: {test}");
 
-    // The SGP41 wants 10 s of conditioning after power-up, ~50 ms per call
-    for _ in 0..200 {
+    // The SGP41 wants 10 s of conditioning after power-up, and never more.
+    // Like Sensirion's reference driver, condition once a second, ten times;
+    // each call takes ~50 ms, so the waits are trimmed to keep the total
+    // under 10 s from the first call.
+    let mut timer = NoopDelay::new();
+    for _ in 0..10 {
         sensor.execute_conditioning().expect("Unable to condition");
+        timer.delay_ms(940);
     }
 
     // Measure with the default compensation of 50 %RH and 25 °C
