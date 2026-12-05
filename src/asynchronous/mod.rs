@@ -1,6 +1,7 @@
+use crate::is_nack;
 use crate::{
     command::Command, Compensation, DeviceVariant, RawMeasurement, Sgp40, Sgp41, TestResult,
-    Variant, I2C_ADDRESS,
+    Variant, I2C_ADDRESS, MEASUREMENT_RETRY_WAIT_US,
 };
 use core::{fmt, marker::PhantomData};
 use embedded_hal_async::i2c::SevenBitAddress;
@@ -137,13 +138,13 @@ where
         match V::VARIANT {
             Variant::Sgp40 => {
                 let mut buffer = [0u8; 3];
-                self.read_command_with_args(command, &compensation.args(), &mut buffer)
+                self.read_measurement(command, &compensation.args(), &mut buffer)
                     .await?;
                 Ok(RawMeasurement::from_voc_word(&buffer))
             }
             Variant::Sgp41 => {
                 let mut buffer = [0u8; 6];
-                self.read_command_with_args(command, &compensation.args(), &mut buffer)
+                self.read_measurement(command, &compensation.args(), &mut buffer)
                     .await?;
                 Ok(RawMeasurement::from_voc_nox_words(&buffer))
             }
@@ -162,9 +163,13 @@ where
         Ok(TestResult::from_words(V::VARIANT, &buffer))
     }
 
-    /// Turn the hotplate off and return the sensor to idle, which is where it
-    /// belongs between measurements: the heater is what makes the SGP4x draw
-    /// current.
+    /// Turn the hotplate off and return the sensor to idle (34 µA typical).
+    ///
+    /// This is a trade-off, not free power saving. Afterwards an SGP41 must
+    /// be conditioned again ([`execute_conditioning`](Sgp4x::execute_conditioning))
+    /// before measuring, and the datasheet notes that keeping the heater on
+    /// with a measurement about once a second spares the NOx signal a long
+    /// run-in. The Gas Index Algorithm likewise expects 1 s sampling.
     pub async fn heater_disable(&mut self) -> Result<(), Error<I2C::Error>> {
         self.write_command(Command::HeaterDisable).await
     }
@@ -180,6 +185,39 @@ where
     }
 }
 
+impl<I2C, D, V> Sgp4x<I2C, D, V>
+where
+    I2C: embedded_hal_async::i2c::I2c,
+    D: embedded_hal_async::delay::DelayNs,
+    V: DeviceVariant,
+{
+    /// Sends a measurement command, waits its execution time, and reads the
+    /// result, reading once more after [`MEASUREMENT_RETRY_WAIT_US`] if the
+    /// sensor NACKs the first read because it is still measuring.
+    async fn read_measurement(
+        &mut self,
+        command: Command,
+        args: &[u16],
+        buffer: &mut [u8],
+    ) -> Result<(), Error<I2C::Error>> {
+        self.write_command_with_args(command, args).await?;
+        match self.read_response(buffer).await {
+            Err(Error::I2c(error)) if is_nack(&error) => {
+                self.delay.delay_us(MEASUREMENT_RETRY_WAIT_US).await;
+                self.read_response(buffer).await
+            }
+            result => result,
+        }
+    }
+
+    /// Reads and CRC-checks a response, without sending a command first.
+    async fn read_response(&mut self, buffer: &mut [u8]) -> Result<(), Error<I2C::Error>> {
+        sensirion_i2c::i2c_async::read_words_with_crc(&mut self.i2c, self.address, buffer)
+            .await
+            .map_err(Error::from)
+    }
+}
+
 impl<I2C, D> Sgp4x<I2C, D, Sgp41>
 where
     I2C: embedded_hal_async::i2c::I2c,
@@ -188,14 +226,19 @@ where
     /// Condition the VOC pixel by running it at the NOx pixel's operating
     /// temperature, returning the VOC raw signal.
     ///
-    /// The datasheet asks for this to be run for 10 s after power-up, and
-    /// never longer, before switching to
-    /// [`measure_raw_signals`](Self::measure_raw_signals): call it in a loop
-    /// (each call takes ~50 ms) for that first 10 s. The command always
-    /// carries the default compensation parameters.
+    /// The datasheet asks for conditioning before the first
+    /// [`measure_raw_signals`](Self::measure_raw_signals) after every
+    /// power-up *and* every [`heater_disable`](Self::heater_disable), for
+    /// 10 s and never longer: running the NOx pixel at its conditioning
+    /// temperature past 10 s can damage the sensing material.
+    ///
+    /// Sensirion's reference driver calls this once a second, ten times,
+    /// then starts measuring, rather than back to back. Time the 10 s from
+    /// the first call. The command always carries the default compensation
+    /// parameters, as the datasheet specifies.
     pub async fn execute_conditioning(&mut self) -> Result<RawMeasurement, Error<I2C::Error>> {
         let mut buffer = [0u8; 3];
-        self.read_command_with_args(
+        self.read_measurement(
             Command::ExecuteConditioning,
             &Compensation::DEFAULT.args(),
             &mut buffer,
@@ -446,6 +489,86 @@ mod tests {
                     )))
                 )
             },
+        );
+    }
+
+    #[test]
+    fn test_measure_raw_signals_retries_a_nacked_read() {
+        // The sensor NACKs while it is still measuring; the driver waits a
+        // little longer and reads once more.
+        run::<Sgp41, _>(
+            &[
+                write(
+                    Command::MeasureRawSignals(Variant::Sgp41),
+                    &[0x8000, 0x6666],
+                ),
+                Transaction::read(I2C_ADDRESS, vec![0; 6]).with_error(nack()),
+                read(&[44, 66]),
+            ],
+            &[wait_ms(50), wait_ms(5)],
+            async |mut device| {
+                assert_matches!(
+                    device.measure_raw_signals().await,
+                    Ok(RawMeasurement::Full { voc: 44, nox: 66 })
+                )
+            },
+        );
+    }
+
+    #[test]
+    fn test_execute_conditioning_retries_a_nacked_read() {
+        run::<Sgp41, _>(
+            &[
+                write(Command::ExecuteConditioning, &[0x8000, 0x6666]),
+                Transaction::read(I2C_ADDRESS, vec![0; 3]).with_error(nack()),
+                read(&[44]),
+            ],
+            &[wait_ms(50), wait_ms(5)],
+            async |mut device| {
+                assert_matches!(
+                    device.execute_conditioning().await,
+                    Ok(RawMeasurement::Partial { voc: 44 })
+                )
+            },
+        );
+    }
+
+    #[test]
+    fn test_measure_raw_signals_retries_only_once() {
+        run::<Sgp40, _>(
+            &[
+                write(
+                    Command::MeasureRawSignals(Variant::Sgp40),
+                    &[0x8000, 0x6666],
+                ),
+                Transaction::read(I2C_ADDRESS, vec![0; 3]).with_error(nack()),
+                Transaction::read(I2C_ADDRESS, vec![0; 3]).with_error(nack()),
+            ],
+            &[wait_ms(30), wait_ms(5)],
+            async |mut device| {
+                assert_matches!(
+                    device.measure_raw_signals().await,
+                    Err(Error::I2c(ErrorKind::NoAcknowledge(_)))
+                )
+            },
+        );
+    }
+
+    #[test]
+    fn test_measure_raw_signals_does_not_retry_other_errors() {
+        // A CRC failure is bad data, not a busy sensor: no second read.
+        let mut response: Vec<u8> = RawMeasurement::Partial { voc: 44 }.into();
+        response[2] ^= 0xff;
+        run::<Sgp40, _>(
+            &[
+                write(
+                    Command::MeasureRawSignals(Variant::Sgp40),
+                    &[0x8000, 0x6666],
+                ),
+                Transaction::read(I2C_ADDRESS, response),
+            ],
+            &[wait_ms(30)],
+            async |mut device| assert_matches!(device.measure_raw_signals().await, Err(Error::Crc)),
         );
     }
 

@@ -16,6 +16,9 @@ readme = "README.md"
 bitflags = "2.9.0"
 embedded-hal = "1.0.0"
 embedded-hal-async = { version = "1.0.0", optional = true }
+# Used directly only to re-read a measurement the sensor NACKed; see
+# `MEASUREMENT_RETRY_WAIT_US`.
+sensirion-i2c = "0.4.0"
 measurements = { version = "0.11.0", optional = true }
 # Built from git until sensirion-core 0.2.0 is on crates.io. The `version`
 # is what `cargo publish` emits, so the published crate depends on the
@@ -32,7 +35,6 @@ ctor = "0.4.0"
 embedded-hal-mock = { version = "0.11.1", default-features = false, features = ["eh1"] }
 env_logger = "0.11.6"
 futures = { version = "0.3.31", default-features = false, features = ["executor"] }
-sensirion-i2c = "0.4.0"
 
 [features]
 default = ["measurements"]
@@ -49,7 +51,8 @@ log = ["sensirion-core/log"]
 embedded-hal-async = [
     "dep:embedded-hal-async",
     "embedded-hal-mock/embedded-hal-async",
-    "sensirion-core/embedded-hal-async"
+    "sensirion-core/embedded-hal-async",
+    "sensirion-i2c/embedded-hal-async"
 ]
 
 # Without this docs.rs builds the default feature set and the `asynchronous`
