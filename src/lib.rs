@@ -32,6 +32,21 @@ pub use sensirion_core::Error;
 /// translates it.
 pub const I2C_ADDRESS: SevenBitAddress = 0x59;
 
+/// How long to wait before reading a measurement result a second time when
+/// the sensor NACKed the first read.
+///
+/// The driver waits each command's datasheet maximum before reading, but
+/// the sensor NACKs its address while a measurement is still running and
+/// the datasheet allows polling until it ACKs. ESPHome waits 55 ms rather
+/// than 50 for an SGP41 measurement, so a slow part is plausible; one retry
+/// after this long covers that without lengthening every measurement.
+pub(crate) const MEASUREMENT_RETRY_WAIT_US: u32 = 5_000;
+
+/// Whether a bus error is the sensor NACKing, i.e. still busy.
+pub(crate) fn is_nack<E: embedded_hal::i2c::Error>(error: &E) -> bool {
+    matches!(error.kind(), embedded_hal::i2c::ErrorKind::NoAcknowledge(_))
+}
+
 mod sealed {
     pub trait Sealed {}
     impl Sealed for super::Sgp40 {}
@@ -122,8 +137,8 @@ impl Compensation {
     /// humidity in m%RH, without floating point. Out-of-range values are
     /// clamped.
     pub fn from_milli(temperature_milli_celsius: i32, humidity_milli_percent: u32) -> Self {
-        let temperature = (i64::from(temperature_milli_celsius) + 45_000) * 65_535 / 175_000;
-        let humidity = i64::from(humidity_milli_percent) * 65_535 / 100_000;
+        let temperature = rounded_ticks(i64::from(temperature_milli_celsius) + 45_000, 175_000);
+        let humidity = rounded_ticks(i64::from(humidity_milli_percent), 100_000);
         Compensation {
             humidity: humidity.clamp(0, 65_535) as u16,
             temperature: temperature.clamp(0, 65_535) as u16,
@@ -231,15 +246,24 @@ impl From<RawMeasurement> for Vec<u8> {
     }
 }
 
-/// The byte an SGP40 reports when every test passed, and the fixed high byte
-/// of the SGP41's self-test response.
+/// The high byte an SGP40 reports when every test passed.
 const SELF_TEST_PASSED: u8 = 0xd4;
+
+/// The SGP41 self-test bits that carry a verdict: bit 0 for the VOC pixel,
+/// bit 1 for the NOx pixel.
+const SGP41_PIXEL_BITS: u8 = 0b0011;
+
+/// The SGP41 self-test bits whose meaning Sensirion documents
+/// inconsistently: the datasheet says to ignore bits 2 and 3, while the
+/// header of Sensirion's reference C driver describes all four low bits as
+/// per-pixel results.
+const SGP41_UNDEFINED_BITS: u8 = 0b1100;
 
 bitflags! {
     /// Result of the built-in self test, which checks the integrity of both
     /// the hotplate and the MOx material.
     ///
-    /// No flags set means every test passed; see [`TestResult::passed`]. Only
+    /// [`TestResult::passed`] looks only at the two pixel flags. Only
     /// the SGP41 reports which pixel failed — an SGP40 answers pass or fail
     /// for the sensor as a whole, so its failures surface as
     /// [`TestResult::VOC_FAILURE`], the one pixel it has.
@@ -254,9 +278,24 @@ bitflags! {
 }
 
 impl TestResult {
-    /// Whether every test passed.
+    /// Whether every test passed: neither pixel reported a failure.
+    ///
+    /// Bits outside the two pixel flags do not count against the sensor;
+    /// see [`TestResult::undefined_bits`].
     pub fn passed(&self) -> bool {
-        self.is_empty()
+        !self.intersects(TestResult::VOC_FAILURE | TestResult::NOX_FAILURE)
+    }
+
+    /// Any of the SGP41's undefined self-test bits (bits 2 and 3) the sensor
+    /// set, or 0.
+    ///
+    /// The datasheet says to ignore them and [`passed`](Self::passed) does,
+    /// but Sensirion's reference C driver documents all four low bits as
+    /// per-pixel results, so they are kept here rather than discarded. A
+    /// nonzero value is worth logging; it is not a failure by the
+    /// datasheet's definition.
+    pub fn undefined_bits(&self) -> u16 {
+        self.bits() & u16::from(SGP41_UNDEFINED_BITS)
     }
 
     /// Checks if one or more tests of the VOC pixel failed.
@@ -286,11 +325,13 @@ impl TestResult {
                     TestResult::VOC_FAILURE
                 }
             }
-            // The SGP41 puts one flag per pixel in the low nibble of the low
-            // byte, and the datasheet says to ignore the high byte. The two
-            // undefined bits of the nibble are retained rather than masked
-            // off, so an unexpected answer does not read as a pass.
-            Variant::Sgp41 => TestResult::from_bits_retain(u16::from(buffer[1] & 0x0f)),
+            // The SGP41 puts one flag per pixel in bits 0 and 1 of the low
+            // byte, and the datasheet says to ignore the high byte entirely.
+            // Bits 2 and 3 are retained for `undefined_bits` but are not
+            // flags, so `passed` ignores them as the datasheet asks.
+            Variant::Sgp41 => TestResult::from_bits_retain(u16::from(
+                buffer[1] & (SGP41_PIXEL_BITS | SGP41_UNDEFINED_BITS),
+            )),
         }
     }
 }
@@ -302,6 +343,8 @@ impl fmt::Display for TestResult {
 }
 
 /// The SGP41's self-test response for a given set of failures (test helper).
+/// The high byte is one the datasheet says to ignore; 0xd4 is used because
+/// that is what the SGP40 sends on a pass.
 #[cfg(test)]
 impl From<TestResult> for Vec<u8> {
     fn from(value: TestResult) -> Self {
@@ -316,18 +359,34 @@ pub(crate) fn sgp40_self_test_response(passed: bool) -> Vec<u8> {
     word_with_crc(if passed { 0xd400 } else { 0x4b00 })
 }
 
+/// Scales `value / full_scale` onto the sensor's 0..=65535 ticks, rounding
+/// to the nearest tick (halves up) so the datasheet's reference values come
+/// out exactly: 50 %RH is 32767.5 ticks, which the datasheet gives as 0x8000.
+fn rounded_ticks(value: i64, full_scale: i64) -> i64 {
+    // Rounding before clamping is safe: anything below zero clamps to 0, and
+    // `div_euclid` keeps small negative values from rounding toward zero.
+    (value * 65_535 + full_scale / 2).div_euclid(full_scale)
+}
+
+/// Rounds a tick value to the nearest whole tick and clamps it to range.
+///
+/// `f64::round` is not available in `core`, so this adds a half and lets the
+/// saturating `as` cast truncate the (non-negative, clamped) result.
+#[cfg(feature = "measurements")]
+fn round_ticks(raw: f64) -> u16 {
+    (raw.clamp(0.0, u16::MAX as f64) + 0.5) as u16
+}
+
 /// Converts °C to the sensor's raw temperature ticks, clamping to range.
 #[cfg(feature = "measurements")]
 fn temperature_to_raw(celsius: f64) -> u16 {
-    let raw = (celsius + 45.0) * u16::MAX as f64 / 175.0;
-    raw.clamp(0.0, u16::MAX as f64) as u16
+    round_ticks((celsius + 45.0) * u16::MAX as f64 / 175.0)
 }
 
 /// Converts %RH to the sensor's raw humidity ticks, clamping to range.
 #[cfg(feature = "measurements")]
 fn humidity_to_raw(percent: f64) -> u16 {
-    let raw = percent * u16::MAX as f64 / 100.0;
-    raw.clamp(0.0, u16::MAX as f64) as u16
+    round_ticks(percent * u16::MAX as f64 / 100.0)
 }
 
 /// A word followed by its CRC, as sent on the bus (test helper).
@@ -372,9 +431,9 @@ mod tests {
                 Humidity::from_percent(50.0),
             );
             assert_eq!(compensation.temperature_ticks(), 0x6666);
-            // 50 %RH is 32767.5 ticks; the datasheet's 0x8000 default rounds
-            // up where the conversion truncates.
-            assert_eq!(compensation.humidity_ticks(), 0x7fff);
+            // 50 %RH is 32767.5 ticks, which rounds to the datasheet's 0x8000.
+            assert_eq!(compensation.humidity_ticks(), 0x8000);
+            assert_eq!(compensation, Compensation::DEFAULT);
         }
 
         #[test]
@@ -409,6 +468,27 @@ mod tests {
             );
             assert_eq!(high.args(), [u16::MAX, u16::MAX]);
         }
+    }
+
+    #[test]
+    fn test_compensation_from_milli_matches_datasheet_references() {
+        // The datasheet's reference values: 50 %RH / 25 °C are the defaults,
+        // and its range limits map to the ends of the tick range.
+        assert_eq!(
+            Compensation::from_milli(25_000, 50_000),
+            Compensation::DEFAULT
+        );
+        assert_eq!(
+            Compensation::from_milli(-45_000, 0).args(),
+            [0x0000, 0x0000]
+        );
+        assert_eq!(
+            Compensation::from_milli(130_000, 100_000).args(),
+            [0xffff, 0xffff]
+        );
+        // Just below the lower limit still clamps to zero rather than
+        // rounding toward it from the wrong side.
+        assert_eq!(Compensation::from_milli(-45_001, 0).temperature_ticks(), 0);
     }
 
     #[test]
@@ -450,7 +530,7 @@ mod tests {
 
     #[test]
     fn test_test_result_from_words_sgp41() {
-        // The high byte is a fixed 0xd4 and must not become a flag.
+        // The high byte is to be ignored and must not become a flag.
         let passed = TestResult::from_words(Variant::Sgp41, &[0xd4, 0x00, 0x5a]);
         assert!(passed.passed());
         assert!(!passed.voc_failure());
@@ -472,8 +552,29 @@ mod tests {
         );
         assert_eq!(both_failed.to_string(), "VOC_FAILURE | NOX_FAILURE");
 
-        // An undefined bit of the nibble must not read as a pass.
-        assert!(!TestResult::from_words(Variant::Sgp41, &[0xd4, 0x04, 0x00]).passed());
+        // Any high byte is ignored, not just 0xd4.
+        assert!(TestResult::from_words(Variant::Sgp41, &[0x00, 0x00, 0x00]).passed());
+        assert!(TestResult::from_words(Variant::Sgp41, &[0xff, 0x00, 0x00]).passed());
+
+        // Bits 2 and 3 are kept for inspection but, per the datasheet, do not
+        // fail the test.
+        let undefined = TestResult::from_words(Variant::Sgp41, &[0xd4, 0x0c, 0x00]);
+        assert!(undefined.passed());
+        assert_eq!(undefined.undefined_bits(), 0x0c);
+        assert!(!undefined.voc_failure());
+        assert!(!undefined.nox_failure());
+
+        // They do not mask a real pixel failure either.
+        let failed_with_undefined = TestResult::from_words(Variant::Sgp41, &[0xd4, 0x05, 0x00]);
+        assert!(!failed_with_undefined.passed());
+        assert!(failed_with_undefined.voc_failure());
+        assert_eq!(failed_with_undefined.undefined_bits(), 0x04);
+
+        // Bits above the low nibble are not part of the result at all.
+        assert_eq!(
+            TestResult::from_words(Variant::Sgp41, &[0xd4, 0xf0, 0x00]).bits(),
+            0
+        );
     }
 
     #[test]
