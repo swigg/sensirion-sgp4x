@@ -97,3 +97,23 @@ fn main() {
     let (_i2c, _delay) = sensor.release();
 }
 ```
+
+## Alternatives
+
+Other SGP4x crates on crates.io, as of December 2026. Pick whichever fits your project.
+
+| | `sensirion-sgp4x` | [`sgp40`](https://crates.io/crates/sgp40) | [`sgp4x`](https://crates.io/crates/sgp4x) | [`sgp41`](https://crates.io/crates/sgp41) |
+|---|---|---|---|---|
+| SGP40 | ✅ | ✅ | — | — |
+| SGP41 (VOC + NOx) | ✅ | — | ✅ | ✅ |
+| `embedded-hal` | 1.0 | 1.0 | 1.0 | 0.2 |
+| Async (`embedded-hal-async`) | ✅ | — | — | — |
+| Compensation without floating point | ✅ | ✅ | ✅ | ✅ |
+| Compensation from `measurements` types | ✅ | — | — | — |
+| Self-test reports which pixel failed | ✅ | — | — | ✅ |
+| VOC/NOx index built in | — ¹ | VOC (fixed-point) | VOC + NOx (float) | — |
+
+¹ The driver returns raw signals only. The Gas Index Algorithm keeps state that you may
+want to own yourself, for example to save it across deep sleep or to set your own
+sampling interval. Pair this crate with
+[`gas-index-algorithm`](https://crates.io/crates/gas-index-algorithm) to get indexes.
