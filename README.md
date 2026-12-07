@@ -59,6 +59,18 @@ either sensor.
 
 ## Usage
 
+Both halves of the driver are documented and runnable: the `blocking` and
+`asynchronous` module docs each carry a worked example, and
+the `examples/` directory has the same sequence as two programs you can run
+against a mocked bus —
+
+```text
+cargo run --example blocking
+cargo run --example asynchronous --features embedded-hal-async
+```
+
+### Blocking
+
 ```rust,no_run
 use sensirion_sgp4x::{blocking::Sgp41Driver, Compensation};
 use embedded_hal::delay::DelayNs;
@@ -109,6 +121,14 @@ fn main() {
     let (_i2c, _delay) = sensor.release();
 }
 ```
+
+### Async
+
+Enable the `embedded-hal-async` feature and the API is the same, awaited:
+`sensirion_sgp4x::asynchronous::Sgp41Driver` in place of the blocking one. The
+[module's documentation](https://docs.rs/sensirion-sgp4x/latest/sensirion_sgp4x/asynchronous/)
+carries a full worked example, and `examples/asynchronous.rs` is the blocking
+example with `.await` added — diffing the two shows the entire difference.
 
 ## Alternatives
 

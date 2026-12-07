@@ -9,7 +9,14 @@ license = "MIT"
 keywords = ["sensirion", "sensor", "voc", "nox", "sgp4x"]
 categories = ["embedded", "hardware-support", "no-std"]
 repository = "https://github.com/swigg/sensirion-sgp4x"
-include = ["/src/**/*.rs", "/Cargo.toml", "/README.md", "/CHANGELOG.md", "/LICENSE.txt"]
+include = [
+    "/src/**/*.rs",
+    "/examples/**/*.rs",
+    "/Cargo.toml",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE.txt",
+]
 readme = "README.md"
 
 [dependencies]
@@ -61,3 +68,7 @@ embedded-hal-async = [
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
+
+[[example]]
+name = "asynchronous"
+required-features = ["embedded-hal-async"]

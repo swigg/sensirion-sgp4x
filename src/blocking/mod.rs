@@ -1,3 +1,40 @@
+//! Blocking driver, over any `embedded-hal` I2C bus and delay provider.
+//!
+//! [`crate::asynchronous`] is the same API with `.await`; the two are kept
+//! deliberately identical so a project can switch without relearning it.
+//!
+//! ```rust,no_run
+//! use embedded_hal_mock::eh1::{delay::NoopDelay, i2c};
+//! use sensirion_sgp4x::{blocking::Sgp41Driver, Compensation};
+//!
+//! // Replace these two with your platform's I2C bus and delay provider;
+//! // nothing below changes. `Sgp40Driver` drives an SGP40 instead.
+//! let mut sensor = Sgp41Driver::new(i2c::Mock::new(&[]), NoopDelay::new());
+//!
+//! let test = sensor.self_test().unwrap();
+//! assert!(test.passed(), "self test failed: {test}");
+//!
+//! // An SGP41 needs about 10 s of conditioning after power-up, and never
+//! // more than that. Space the calls a second apart on real hardware.
+//! for _ in 0..10 {
+//!     sensor.execute_conditioning().unwrap();
+//! }
+//!
+//! // Compensate with a reading from a nearby humidity sensor, in m°C and
+//! // m%RH. `measure_raw_signals()` uses the datasheet's 50 %RH / 25 °C.
+//! let measurement = sensor
+//!     .measure_raw_signals_with_compensation(Compensation::from_milli(21_500, 43_000))
+//!     .unwrap();
+//! println!("VOC {}, NOx {:?}", measurement.voc(), measurement.nox());
+//!
+//! // Leaving the heater on costs current; turning it off costs an SGP41
+//! // another conditioning cycle before its next measurement.
+//! sensor.heater_disable().unwrap();
+//! let (_i2c, _delay) = sensor.release();
+//! ```
+//!
+//! See `examples/blocking.rs` for the same sequence as a program that runs.
+
 use crate::is_nack;
 use crate::{
     command::Command, Compensation, DeviceVariant, RawMeasurement, Sgp40, Sgp41, TestResult,

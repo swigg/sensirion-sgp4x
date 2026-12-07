@@ -1,3 +1,40 @@
+//! Asynchronous driver, available with the `embedded-hal-async` feature.
+//!
+//! The mirror of [`crate::blocking`]: the same methods, awaited. This example
+//! drives it with `futures`' executor so it runs on a host; on a target it
+//! would be an embassy task or whatever your runtime provides.
+//!
+//! ```rust,no_run
+//! use embedded_hal_mock::eh1::{delay::NoopDelay, i2c};
+//! use sensirion_sgp4x::{asynchronous::Sgp41Driver, Compensation};
+//!
+//! futures::executor::block_on(async {
+//!     // Replace these two with your platform's async I2C bus and delay
+//!     // provider; nothing below changes.
+//!     let mut sensor = Sgp41Driver::new(i2c::Mock::new(&[]), NoopDelay::new());
+//!
+//!     let test = sensor.self_test().await.unwrap();
+//!     assert!(test.passed(), "self test failed: {test}");
+//!
+//!     // An SGP41 needs about 10 s of conditioning after power-up, and never
+//!     // more than that. Space the calls a second apart on real hardware.
+//!     for _ in 0..10 {
+//!         sensor.execute_conditioning().await.unwrap();
+//!     }
+//!
+//!     let measurement = sensor
+//!         .measure_raw_signals_with_compensation(Compensation::from_milli(21_500, 43_000))
+//!         .await
+//!         .unwrap();
+//!     println!("VOC {}, NOx {:?}", measurement.voc(), measurement.nox());
+//!
+//!     sensor.heater_disable().await.unwrap();
+//!     let (_i2c, _delay) = sensor.release();
+//! });
+//! ```
+//!
+//! See `examples/asynchronous.rs` for the same sequence as a program that runs.
+
 use crate::is_nack;
 use crate::{
     command::Command, Compensation, DeviceVariant, RawMeasurement, Sgp40, Sgp41, TestResult,

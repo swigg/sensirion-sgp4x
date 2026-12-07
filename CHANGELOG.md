@@ -19,6 +19,13 @@ Sensirion's reference C drivers and ESPHome's `sgp4x` component.
 - The README's conditioning example ran 200 back-to-back calls, which
   overshoots the datasheet's 10 s maximum. It now conditions once a second,
   ten times, like Sensirion's reference driver.
+- The `blocking` and `asynchronous` modules each carry a worked example in
+  their documentation, so both halves of the driver are shown rather than
+  only the blocking one in the README. Both are doctested.
+- Added `examples/blocking.rs` and `examples/asynchronous.rs`: the same
+  sequence as runnable programs against a mocked bus, differing only by
+  `.await`. They assert the exact bus traffic they expect and CI runs them,
+  so a command code or argument order drifting breaks the build.
 - Documented that an SGP41 must be conditioned again after `heater_disable`,
   the cost of turning the heater off, the 0.6 ms power-up time, and discarding
   the first reading when not using the Gas Index Algorithm.
