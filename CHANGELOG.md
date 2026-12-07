@@ -19,6 +19,10 @@ Sensirion's reference C drivers and ESPHome's `sgp4x` component.
 - The README's conditioning example ran 200 back-to-back calls, which
   overshoots the datasheet's 10 s maximum. It now conditions once a second,
   ten times, like Sensirion's reference driver.
+- Depends on the published `sensirion-core` 0.2.0 from crates.io rather than
+  a git revision of it, so the repo builds what a downstream gets. This is
+  what `cargo publish` was already emitting, so the dependency is unchanged
+  for anyone using 0.2.0 of this crate.
 - The `blocking` and `asynchronous` modules each carry a worked example in
   their documentation, so both halves of the driver are shown rather than
   only the blocking one in the README. Both are doctested.
