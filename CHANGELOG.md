@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 - 2026-12-07
 
 Datasheet conformance fixes, checked against the SGP40 and SGP41 datasheets,
 Sensirion's reference C drivers and ESPHome's `sgp4x` component.
